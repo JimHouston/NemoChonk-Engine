@@ -26,6 +26,10 @@ os.environ.setdefault("RAYON_NUM_THREADS", "1")
 
 from tekken_tokenizer import TekkenTokenizer, new_call_id, split_reasoning_and_tools, split_think_prefix
 
+from vision_spool import stage as _stage_fallback_image, release as _release_images
+
+
+
 
 class ShmImageRingClient:
     """Process-shared 3-slot FP32 POSIX SHM Image Ring client (backed by build/libnc_shm.so)."""
@@ -673,6 +677,9 @@ def _generate(
     think_open, think_close = think_ids
     req = dict(req, think_ids=[think_open, think_close], thinking_budget=max(0, int(budget)), in_think=int(in_think))
     reasoning = 0
+    if gone is not None and gone():
+        yield {"gone": True}
+        return
     asked = time.monotonic()
     events = client.stream_tokens(req, keepalive_s=5.0)
     try:
@@ -680,6 +687,7 @@ def _generate(
             if gone is not None and (ev.get("keepalive") or time.monotonic() - asked >= 1.0):
                 asked = time.monotonic()
                 if gone():
+                    events.close()
                     yield {"gone": True}
                     return
             if ev.get("keepalive"):
@@ -744,6 +752,17 @@ def make_handler(
             try:
                 readable, _, _ = select.select([self.connection], [], [], 0)
                 return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
+
+        def _chat_client_gone(self) -> bool:
+            # The authenticated loopback proxy owns this hop and never
+            # write-half-closes it while expecting a response.
+            if (self.client_address[0] == "127.0.0.1"
+                    and self.headers.get("X-Nemo-Proxy-No-Half-Close") == "1"):
+                return self._client_gone()
+            try:
+                return bool(self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
             except OSError:
                 return True
 
@@ -1002,15 +1021,12 @@ def make_handler(
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
                 if images:
-                    shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
+                    shm_pub = None  # Private IPC: only the validated noswap spool carries pixels.
                     if shm_pub is not None:
                         img_descs, shm_slots, shm_gens = shm_pub
                     else:
-                        for idx, (h, w, raw_f32) in enumerate(images):
-                            fpath = f"/dev/shm/nc_img_{uuid.uuid4().hex}_{idx}.f32"
-                            with open(fpath, "wb") as f:
-                                f.write(raw_f32)
-                            tmp_img_paths.append(fpath)
+                        for h, w, raw_f32 in images:
+                            fpath = _stage_fallback_image(raw_f32, tmp_img_paths)
                             img_descs.append({"height": h, "width": w, "path": fpath})
 
                 max_seq = int(client.health()["max_seq_len"])
@@ -1138,7 +1154,10 @@ def make_handler(
                     stream_closed = False
                     finished = False
                     saw_eos = False
-                    for ev in _generate(client, req, think_ids, budget, in_think=open_think):
+                    for ev in _generate(client, req, think_ids, budget, gone=self._chat_client_gone, in_think=open_think):
+                        if ev.get("gone"):
+                            self.close_connection = True
+                            return
                         if ev.get("keepalive"):
                             if sse_buf:
                                 if not _write_sse(sse_buf):
@@ -1313,7 +1332,7 @@ def make_handler(
                 gen_ids: list[int] = []
                 stats: dict[str, Any] = {}
                 saw_eos = False
-                for ev in _generate(client, req, think_ids, budget, gone=self._client_gone, in_think=open_think):
+                for ev in _generate(client, req, think_ids, budget, gone=self._chat_client_gone, in_think=open_think):
                     if "token" in ev:
                         tok = int(ev["token"])
                         if tok == no_call:
@@ -1326,6 +1345,7 @@ def make_handler(
                     elif ev.get("done"):
                         stats = ev
                     elif ev.get("gone"):
+                        self.close_connection = True
                         return  # the client left; closing the engine's socket ended its request
                 if not stats and not forced:  # a forced call without the engine's confirmation is answered 502 below
                     self._send_json(500, {"error": {"message": "the engine closed the request before it finished",
@@ -1435,11 +1455,7 @@ def make_handler(
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
-                for p in tmp_img_paths:
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
+                _release_images(tmp_img_paths)
 
         def _handle_anthropic_messages(self, body: dict[str, Any]) -> None:
             try:
@@ -1489,15 +1505,12 @@ def make_handler(
                     prompt_ids = list(prompt_ids) + suffix
                 img_descs: list[dict[str, Any]] = []
                 if images:
-                    shm_pub = shm_ring.publish_images(images) if shm_ring is not None else None
+                    shm_pub = None  # Private IPC: only the validated noswap spool carries pixels.
                     if shm_pub is not None:
                         img_descs, shm_slots, shm_gens = shm_pub
                     else:
-                        for idx, (h, w, raw_f32) in enumerate(images):
-                            fpath = f"/dev/shm/nc_img_{uuid.uuid4().hex}_{idx}.f32"
-                            with open(fpath, "wb") as f:
-                                f.write(raw_f32)
-                            tmp_img_paths.append(fpath)
+                        for h, w, raw_f32 in images:
+                            fpath = _stage_fallback_image(raw_f32, tmp_img_paths)
                             img_descs.append({"height": h, "width": w, "path": fpath})
 
                 max_seq = int(client.health()["max_seq_len"])
@@ -1970,11 +1983,7 @@ def make_handler(
             finally:
                 if shm_slots and shm_ring is not None:
                     shm_ring.abort(shm_slots, shm_gens)
-                for p in tmp_img_paths:
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
+                _release_images(tmp_img_paths)
 
         def _handle_completion(self, body: dict[str, Any]) -> None:
             try:
